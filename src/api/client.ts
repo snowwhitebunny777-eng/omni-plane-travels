@@ -1,0 +1,687 @@
+import type { ApiConfig, Message, RequestOptions, StreamOptions, CompletionResult } from './types';
+import { nativeFetch } from '../utils/nativeFetch';
+import { STORAGE_KEYS } from '../config/storageKeys';
+import { notifyRateLimited, bucketKeyForConfig } from './rateLimiter';
+
+// 获取代理 URL（校验协议安全性）
+export function getProxyUrl(): string | null {
+  try {
+    const url = localStorage.getItem(STORAGE_KEYS.PROXY_URL)?.trim();
+    if (!url) return null;
+    // 只允许 http/https 协议，防止 javascript: / file: 等危险协议
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      console.warn(`%c[Proxy] ✗ 代理 URL 协议不安全，已忽略: ${parsed.protocol}`, 'color: #ef4444; font-weight: bold');
+      console.warn('你填的值:', url);
+      console.warn('正确格式: https://你的worker名.workers.dev');
+      return null;
+    }
+    return url;
+  } catch {
+    const raw = localStorage.getItem(STORAGE_KEYS.PROXY_URL)?.trim();
+    if (raw) {
+      console.warn(`%c[Proxy] ✗ 代理 URL 格式无效，已忽略`, 'color: #ef4444; font-weight: bold');
+      console.warn('你填的值:', raw);
+      console.warn('正确格式: https://你的worker名.workers.dev');
+      console.warn('常见错误: 忘记写 https:// 或者有多余空格');
+    }
+    return null;
+  }
+}
+
+/** 统一准备请求 URL 和 Headers（处理代理逻辑） */
+export function prepareFetchRequest(endpoint: string, apiKey?: string, extraHeaders?: Record<string, string>): { url: string; headers: Record<string, string> } {
+  const proxyUrl = getProxyUrl();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...extraHeaders,
+  };
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+
+  // 代理日志：记录请求路由信息
+  console.groupCollapsed(`%c[Proxy] 请求路由`, 'color: #818cf8; font-weight: bold');
+  console.log('目标 API:', endpoint);
+  console.log('代理地址:', proxyUrl || '(未设置，直连模式)');
+  console.log('Authorization:', apiKey ? '✓ 已设置' : '✗ 未设置');
+  if (proxyUrl) {
+    console.log('%c→ 使用代理转发', 'color: #22c55e');
+    console.log('实际请求 URL:', proxyUrl);
+    console.log('X-Target-URL:', endpoint);
+  } else {
+    console.log('%c→ 直连模式', 'color: #eab308');
+    console.log('实际请求 URL:', endpoint);
+  }
+  console.groupEnd();
+
+  if (proxyUrl) {
+    headers['X-Target-URL'] = endpoint;
+    return { url: proxyUrl, headers };
+  }
+  return { url: endpoint, headers };
+}
+
+// URL拼接 - 支持多种provider
+export function buildEndpoint(config: ApiConfig): string {
+  const base = config.baseUrl.replace(/\/+$/, '');
+  if (base.endsWith('/chat/completions')) return base;
+  if (base.endsWith('/v1') || base.endsWith('/openai')) return `${base}/chat/completions`;
+  if (base.endsWith('/v1beta')) return `${base}/openai/chat/completions`;
+  // URL 已含版本路径（如 /v2/xxx）时直接追加 /chat/completions，不插入多余的 /v1
+  if (/\/v\d+\//.test(base)) return `${base}/chat/completions`;
+  return `${base}/v1/chat/completions`;
+}
+
+/** DeepSeek 推理模型首 token 和完整生成通常更慢，避免 2 分钟硬中止截断正文。 */
+export function getRequestTimeoutMs(config: ApiConfig): number {
+  return config.provider === 'deepseek' ? 300_000 : 120_000;
+}
+
+function buildRequestBody(config: ApiConfig, messages: Message[], options: RequestOptions = {}) {
+  const body: Record<string, unknown> = {
+    model: config.model,
+    messages,
+    temperature: options.temperature ?? config.temperature ?? 0.7,
+    stream: options.stream ?? config.stream ?? true,
+  };
+  if (options.maxTokens ?? config.maxTokens) body.max_tokens = options.maxTokens ?? config.maxTokens;
+  // 预设的 top_p 优先于全局配置
+  const topP = options.topP ?? config.topP;
+  if (topP != null) body.top_p = topP;
+  if (config.topK != null) body.top_k = config.topK;
+  if (config.reasoningEffort && config.reasoningEffort !== '关闭') body.reasoning_effort = config.reasoningEffort;
+  if (options.responseFormat === 'json') body.response_format = { type: 'json_object' };
+  // Google不支持某些参数
+  if (config.provider === 'google') {
+    delete body.frequency_penalty;
+    delete body.presence_penalty;
+  }
+  return body;
+}
+
+// 多格式内容提取
+function extractStreamContent(json: any): string {
+  if (!json) return '';
+  // OpenAI标准
+  const delta = json.choices?.[0]?.delta;
+  if (delta?.content) return delta.content;
+  if (delta?.reasoning_content) return '';
+  // Gemini
+  if (json.candidates?.[0]?.content?.parts) {
+    const parts = json.candidates[0].content.parts;
+    for (const p of parts) { if (p.text) return p.text; }
+  }
+  // Anthropic
+  if (json.delta?.text) return json.delta.text;
+  if (json.delta?.type === 'content_block_delta' && json.delta?.content_block?.text) return json.delta.content_block.text;
+  // 通用
+  if (json.text) return json.text;
+  if (json.content) return typeof json.content === 'string' ? json.content : '';
+  if (json.output_text) return json.output_text;
+  return '';
+}
+
+function extractReasoningContent(json: any): string {
+  if (!json) return '';
+  const delta = json.choices?.[0]?.delta;
+  if (delta?.reasoning_content) return delta.reasoning_content;
+  if (delta?.reasoning) return delta.reasoning;
+  return '';
+}
+
+/** 保留服务端结束原因，用于区分模型主动停止、token 上限和连接提前断开。 */
+export function extractFinishReason(json: any): string | undefined {
+  const reason = json?.choices?.[0]?.finish_reason
+    ?? json?.candidates?.[0]?.finishReason
+    ?? json?.stop_reason;
+  return typeof reason === 'string' && reason ? reason : undefined;
+}
+
+// DeepSeek连续同role合并
+function mergeConsecutiveSameRole(messages: Message[]): Message[] {
+  const merged: Message[] = [];
+  for (const msg of messages) {
+    const last = merged[merged.length - 1];
+    if (last && last.role === msg.role) {
+      last.content += '\n\n' + msg.content;
+    } else {
+      merged.push({ ...msg });
+    }
+  }
+  return merged;
+}
+
+function normalizeMessages(provider: string | undefined, messages: Message[]): Message[] {
+  if (provider === 'deepseek') return mergeConsecutiveSameRole(messages);
+  return messages;
+}
+
+// SSE流解析
+async function parseSSEStream(
+  response: Response,
+  onDelta: (delta: string, accumulated: string) => void,
+  onReasoning?: (reasoning: string) => void,
+): Promise<{ text: string; reasoning: string; finishReason?: string }> {
+  if (!response.body) {
+    throw new Error('SSE 响应体为空（服务端可能未返回流式数据）');
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let accumulated = '';
+  let reasoningAccum = '';
+  let finishReason: string | undefined;
+
+  /** 处理一批 SSE 行（主循环和 flush 共用，消除重复代码） */
+  const processSSELines = (raw: string) => {
+    const parts = raw.split('\n\n');
+    for (const line of parts) {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith('data: ')) continue;
+      const data = trimmed.slice(6).trim();
+      if (data === '[DONE]') continue;
+
+      try {
+        const json = JSON.parse(data);
+        const content = extractStreamContent(json);
+        const reasoning = extractReasoningContent(json);
+        finishReason = extractFinishReason(json) ?? finishReason;
+
+        if (content) {
+          // 累积式provider可能发送全文而非增量
+          if (content.length > accumulated.length && content.startsWith(accumulated)) {
+            const delta = content.slice(accumulated.length);
+            accumulated = content;
+            onDelta(delta, accumulated);
+          } else {
+            accumulated += content;
+            onDelta(content, accumulated);
+          }
+        }
+        if (reasoning && onReasoning) {
+          reasoningAccum += reasoning;
+          onReasoning(reasoningAccum);
+        }
+      } catch {
+        // 跳过解析失败的行
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const lastDoubleNewline = buffer.lastIndexOf('\n\n');
+    if (lastDoubleNewline === -1) continue;
+
+    const complete = buffer.slice(0, lastDoubleNewline);
+    buffer = buffer.slice(lastDoubleNewline + 2);
+    processSSELines(complete);
+  }
+
+  // Flush remaining buffer content that didn't end with \n\n
+  if (buffer.trim()) {
+    processSSELines(buffer);
+  }
+
+  return { text: accumulated, reasoning: reasoningAccum, finishReason };
+}
+
+// 非流式请求（使用 nativeFetch 绕过 CORS）
+export async function requestCompletion(
+  config: ApiConfig,
+  messages: Message[],
+  options: RequestOptions = {},
+): Promise<CompletionResult> {
+  const start = Date.now();
+  const endpoint = buildEndpoint(config);
+  const normalized = normalizeMessages(config.provider, messages);
+  const body = buildRequestBody(config, normalized, { ...options, stream: false });
+  console.log(`🚀 [API] 发起请求 → ${endpoint} (${messages.length} 条消息)`);
+
+  const { url: fetchUrl, headers: fetchHeaders } = prepareFetchRequest(endpoint, config.apiKey);
+
+  const res = await nativeFetch(fetchUrl, {
+    method: 'POST',
+    headers: fetchHeaders,
+    body: JSON.stringify(body),
+    signal: options.signal,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const proxyUrl = getProxyUrl();
+    console.groupCollapsed(`%c[Proxy] ✗ 请求失败 ${res.status}`, 'color: #ef4444; font-weight: bold');
+    console.log('状态码:', res.status, res.statusText);
+    console.log('目标 API:', endpoint);
+    console.log('代理地址:', proxyUrl || '(直连)');
+    console.log('实际请求 URL:', fetchUrl);
+    console.log('错误响应:', errText.slice(0, 500));
+    if (res.status === 0 || res.status === 404) {
+      console.warn('可能原因: 代理地址错误或代理服务未部署');
+    } else if (res.status === 401 || res.status === 403) {
+      console.warn('可能原因: API Key 无效或已过期');
+    } else if (res.status === 429) {
+      console.warn('可能原因: 请求过于频繁，触发限流');
+    } else if (res.status >= 500) {
+      console.warn('可能原因: API 服务端错误，稍后重试');
+    }
+    console.groupEnd();
+    // 尊重服务端 429 限流（L-17）：记录 Retry-After 并抬高该桶间隔
+    if (res.status === 429) {
+      notifyRateLimited(res.headers.get('Retry-After'), bucketKeyForConfig(config));
+    }
+    throw new Error(`API ${res.status}: ${errText.slice(0, 200)}`);
+  }
+
+  const json = await res.json();
+  const text = json.choices?.[0]?.message?.content || extractStreamContent(json) || '';
+  const reasoning = json.choices?.[0]?.message?.reasoning_content || '';
+  const finishReason = extractFinishReason(json);
+  const usage = json.usage ? {
+    promptTokens: json.usage.prompt_tokens || 0,
+    completionTokens: json.usage.completion_tokens || 0,
+    totalTokens: json.usage.total_tokens || 0,
+  } : undefined;
+
+  const elapsed = Date.now() - start;
+  console.log(`✅ [API] 请求完成，耗时 ${elapsed}ms，${text.length} 字`);
+  return { text, reasoning: reasoning || undefined, finishReason, usage, elapsed };
+}
+
+// 流式请求
+export async function requestCompletionStream(
+  config: ApiConfig,
+  messages: Message[],
+  options: StreamOptions,
+): Promise<CompletionResult> {
+  const start = Date.now();
+  const endpoint = buildEndpoint(config);
+  const normalized = normalizeMessages(config.provider, messages);
+  const body = buildRequestBody(config, normalized, { ...options, stream: true });
+
+  const { url: fetchUrl, headers: fetchHeaders } = prepareFetchRequest(endpoint, config.apiKey);
+
+  const res = await fetch(fetchUrl, {
+    method: 'POST',
+    headers: fetchHeaders,
+    body: JSON.stringify(body),
+    signal: options.signal,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const proxyUrl = getProxyUrl();
+    console.groupCollapsed(`%c[Proxy] ✗ 流式请求失败 ${res.status}`, 'color: #ef4444; font-weight: bold');
+    console.log('状态码:', res.status, res.statusText);
+    console.log('目标 API:', endpoint);
+    console.log('代理地址:', proxyUrl || '(直连)');
+    console.log('实际请求 URL:', fetchUrl);
+    console.log('错误响应:', errText.slice(0, 500));
+    console.groupEnd();
+    // 尊重服务端 429 限流（L-17）：记录 Retry-After 并抬高该桶间隔
+    if (res.status === 429) {
+      notifyRateLimited(res.headers.get('Retry-After'), bucketKeyForConfig(config));
+    }
+    throw new Error(`API ${res.status}: ${errText.slice(0, 200)}`);
+  }
+
+  const { text, reasoning, finishReason } = await parseSSEStream(res, options.onDelta, options.onReasoning);
+  return { text, reasoning: reasoning || undefined, finishReason, elapsed: Date.now() - start };
+}
+
+// 重试包装
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 3, baseDelay = 1000): Promise<T> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const status = errMsg.match(/API (\d+)/)?.[1];
+      const retryable = ['408', '429', '500', '502', '503', '504'].includes(status ?? '');
+      if (attempt < maxRetries && retryable) {
+        const delay = baseDelay * Math.pow(2, attempt) + Math.random() * 500;
+        console.warn(`[API] 请求失败 (${status})，${attempt + 1}/${maxRetries} 次重试，等待 ${Math.round(delay)}ms...`);
+        await new Promise(r => setTimeout(r, delay));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('unreachable');
+}
+
+// 流式→非流式降级
+async function requestWithFallback(
+  config: ApiConfig,
+  messages: Message[],
+  options: StreamOptions,
+): Promise<CompletionResult> {
+  if (config.stream === false) {
+    return requestCompletion(config, messages, options);
+  }
+  try {
+    const result = await requestCompletionStream(config, messages, options);
+    // 内容过短（≤5字符）视为异常响应（429被包装成200、内容审核截断等），触发重试
+    if (!result.text || result.text.trim().length <= 5) {
+      console.warn(`[API] 流式响应内容过短（${result.text.length} 字符），降级到非流式重试`);
+      const fallback = await requestCompletion(config, messages, options);
+      if (!fallback.text || fallback.text.trim().length <= 5) {
+        throw new Error(`API 429: 流式和非流式均返回过短响应，疑似限流或内容审核`);
+      }
+      return fallback;
+    }
+    return result;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('400') && (msg.includes('stream') || msg.includes('Stream'))) {
+      return requestCompletion(config, messages, options);
+    }
+    throw err;
+  }
+}
+
+// 主入口：重试 + 降级 + 超时真正 abort（L-04）
+export async function requestStreamWithRetry(
+  config: ApiConfig,
+  messages: Message[],
+  options: StreamOptions,
+): Promise<CompletionResult> {
+  const timeoutMs = getRequestTimeoutMs(config);
+  return withRetry(async () => {
+    if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    // 内部控制器：超时或被外部 signal 中止时，真正 abort 底层 fetch
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort();
+      else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const timeoutId = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        console.warn(`[API] 请求已超过 ${Math.round(timeoutMs / 1000)}s，强制中止`);
+        controller.abort(new DOMException('Streaming timeout exceeded', 'TimeoutError'));
+      }
+    }, timeoutMs);
+
+    try {
+      // 用合并后的 signal 替代调用方的 signal，确保超时也能中止
+      return await requestWithFallback(config, messages, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timeoutId);
+      if (options.signal) options.signal.removeEventListener('abort', onExternalAbort);
+    }
+  });
+}
+
+function getModelListUrls(config: ApiConfig): string[] {
+  const base = config.baseUrl.replace(/\/+$/, '');
+  if (config.provider === 'google') {
+    return [`${base}/v1beta/models?key=${config.apiKey}`];
+  }
+
+  const standardUrl = base.endsWith('/v1') || base.endsWith('/openai')
+    ? `${base}/models`
+    : base.endsWith('/v1/chat/completions')
+      ? base.replace(/\/chat\/completions$/, '/models')
+      : /\/v\d+\//.test(base)
+        ? `${base}/models`
+        : `${base}/v1/models`;
+
+  // DeepSeek 官方接口及部分公益站把模型目录放在 /models，
+  // 但聊天接口仍使用 /v1/chat/completions；两种路径都兼容。
+  if (config.provider !== 'deepseek') return [standardUrl];
+  const root = base
+    .replace(/\/chat\/completions\/?$/, '')
+    .replace(/\/v\d+\/?$/, '');
+  return [...new Set([`${root}/models`, standardUrl])];
+}
+
+// 获取模型列表（使用 nativeFetch 绕过 CORS）
+export async function fetchModels(config: ApiConfig): Promise<string[]> {
+  const urls = getModelListUrls(config);
+  const failures: string[] = [];
+
+  for (const url of urls) {
+    const { url: fetchUrl, headers: fetchHeaders } = prepareFetchRequest(
+      url,
+      config.provider !== 'google' ? config.apiKey : undefined,
+    );
+
+    // 每个候选地址单独计时，避免某个公益站端点无响应时按钮一直转圈。
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    try {
+      const res = await nativeFetch(fetchUrl, { headers: fetchHeaders, signal: controller.signal });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        failures.push(`${url} → ${res.status} ${errText.slice(0, 120)}`);
+        continue;
+      }
+      const json = await res.json();
+      const models = Array.isArray(json.data) ? json.data : Array.isArray(json.models) ? json.models : [];
+      const modelIds = models.map((m: any) => m.id || m.name).filter(Boolean);
+      if (modelIds.length > 0) return modelIds;
+      failures.push(`${url} → 返回了空模型列表`);
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (err instanceof Error && err.name === 'AbortError') {
+        failures.push(`${url} → 请求超时(30秒)`);
+      } else if (errMsg.includes('Failed to fetch') || errMsg.includes('NetworkError')) {
+        failures.push(`${url} → 网络请求失败`);
+      } else {
+        failures.push(`${url} → ${errMsg}`);
+      }
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  throw new Error(`获取模型列表失败：${failures.join('；')}。部分公益站不开放模型列表时，可直接手动填写模型名称。`);
+}
+
+// 测试连接（使用 nativeFetch 绕过 CORS）
+export async function testConnection(config: ApiConfig): Promise<{ success: boolean; message: string; elapsed: number }> {
+  const start = Date.now();
+  let endpoint = '';
+  let fetchUrl = '';
+  try {
+    endpoint = buildEndpoint(config);
+    const body = {
+      model: config.model,
+      messages: [{ role: 'user', content: 'Hi' }],
+      max_tokens: 5,
+      stream: false,
+    };
+
+    const { url: resolvedFetchUrl, headers: fetchHeaders } = prepareFetchRequest(endpoint, config.apiKey);
+    fetchUrl = resolvedFetchUrl;
+
+    const res = await nativeFetch(fetchUrl, {
+      method: 'POST',
+      headers: fetchHeaders,
+      body: JSON.stringify(body),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const proxyUrl = getProxyUrl();
+      console.groupCollapsed(`%c[Proxy] ✗ 测试连接失败 ${res.status}`, 'color: #ef4444; font-weight: bold');
+      console.log('状态码:', res.status, res.statusText);
+      console.log('目标 API:', endpoint);
+      console.log('代理地址:', proxyUrl || '(直连)');
+      console.log('错误响应:', errText.slice(0, 500));
+      console.groupEnd();
+      return { success: false, message: `API ${res.status}: ${errText.slice(0, 200)}`, elapsed: Date.now() - start };
+    }
+
+    return { success: true, message: `连接成功 (${Date.now() - start}ms)`, elapsed: Date.now() - start };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const proxyUrl = getProxyUrl();
+    if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('Network request failed')) {
+      console.groupCollapsed(`%c[Proxy] ✗ 网络请求失败`, 'color: #ef4444; font-weight: bold');
+      console.log('错误信息:', msg);
+      console.log('目标 API:', endpoint);
+      console.log('代理地址:', proxyUrl || '(直连)');
+      console.log('实际请求 URL:', fetchUrl);
+      console.warn('可能原因:');
+      if (proxyUrl) {
+        console.warn('  1. 代理地址错误（检查是否包含 https://）');
+        console.warn('  2. 代理服务未部署或已删除');
+        console.warn('  3. 代理服务有访问限制');
+      } else {
+        console.warn('  1. API 地址错误（检查是否包含 https://）');
+        console.warn('  2. 网络连接问题');
+        console.warn('  3. API 服务不可用');
+      }
+      console.groupEnd();
+      return { success: false, message: '网络请求失败，请检查 API 地址是否正确', elapsed: 0 };
+    }
+    console.groupCollapsed(`%c[Proxy] ✗ 测试连接异常`, 'color: #ef4444; font-weight: bold');
+    console.log('错误信息:', msg);
+    console.log('代理地址:', proxyUrl || '(直连)');
+    console.groupEnd();
+    return { success: false, message: msg, elapsed: 0 };
+  }
+}
+
+// ─── Embedding API (记忆系统向量化) ───
+
+export interface EmbeddingConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export async function fetchEmbedding(
+  config: EmbeddingConfig,
+  text: string,
+): Promise<number[]> {
+  const base = config.baseUrl.replace(/\/+$/, '');
+  let url = base;
+  if (!base.endsWith('/embeddings')) {
+    url = base.endsWith('/v1') ? `${base}/embeddings` : `${base}/v1/embeddings`;
+  }
+
+  const { url: fetchUrl, headers: fetchHeaders } = prepareFetchRequest(url, config.apiKey);
+
+  const res = await fetch(fetchUrl, {
+    method: 'POST',
+    headers: fetchHeaders,
+    body: JSON.stringify({
+      model: config.model,
+      input: text,
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Embedding 请求失败: ${res.status} ${res.statusText}`);
+  }
+
+  const json = await res.json();
+  const embedding = json.data?.[0]?.embedding;
+  if (!Array.isArray(embedding)) {
+    throw new Error('Embedding 响应格式无效');
+  }
+  return embedding as number[];
+}
+
+export async function fetchEmbeddingBatch(
+  config: EmbeddingConfig,
+  texts: string[],
+): Promise<number[][]> {
+  const base = config.baseUrl.replace(/\/+$/, '');
+  let url = base;
+  if (!base.endsWith('/embeddings')) {
+    url = base.endsWith('/v1') ? `${base}/embeddings` : `${base}/v1/embeddings`;
+  }
+
+  const { url: fetchUrl, headers: fetchHeaders } = prepareFetchRequest(url, config.apiKey);
+
+  const res = await fetch(fetchUrl, {
+    method: 'POST',
+    headers: fetchHeaders,
+    body: JSON.stringify({
+      model: config.model,
+      input: texts,
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Embedding 批量请求失败: ${res.status} ${res.statusText}`);
+  }
+
+  const json = await res.json();
+  const data = json.data;
+  if (!Array.isArray(data)) {
+    throw new Error('Embedding 批量响应格式无效');
+  }
+
+  // 按 index 排序
+  const sorted = [...data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  return sorted.map(item => {
+    if (!Array.isArray(item.embedding)) {
+      throw new Error(`Embedding 第 ${item.index} 项格式无效`);
+    }
+    return item.embedding as number[];
+  });
+}
+
+// ─── Rerank API (记忆系统精排) ───
+
+export interface RerankConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface RerankResult {
+  index: number;
+  relevance_score: number;
+}
+
+export async function fetchRerank(
+  config: RerankConfig,
+  query: string,
+  documents: string[],
+): Promise<RerankResult[]> {
+  const base = config.baseUrl.replace(/\/+$/, '');
+  let url = base;
+  if (!base.endsWith('/rerank') && !base.endsWith('/rerank/')) {
+    url = base.endsWith('/v1') ? `${base}/rerank` : `${base}/v1/rerank`;
+  }
+
+  const { url: fetchUrl, headers: fetchHeaders } = prepareFetchRequest(url, config.apiKey);
+
+  const res = await fetch(fetchUrl, {
+    method: 'POST',
+    headers: fetchHeaders,
+    body: JSON.stringify({
+      model: config.model,
+      query,
+      documents,
+      top_n: documents.length,
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Rerank 请求失败: ${res.status} ${res.statusText}`);
+  }
+
+  const json = await res.json();
+  const results = json.results;
+  if (!Array.isArray(results)) {
+    throw new Error('Rerank 响应格式无效');
+  }
+
+  return results.map((item: { index: number; relevance_score: number }) => ({
+    index: item.index,
+    relevance_score: item.relevance_score,
+  }));
+}

@@ -1,0 +1,296 @@
+/* ═══════════════════════════════════════════════
+   设计 Token — 颜色 / 间距 / 排版 / 圆角 / 阴影 / 动画 / 布局
+   主题切换由 [data-theme] 属性驱动（configStore 设置 dataset.theme）
+   ═══════════════════════════════════════════════ */
+
+:root {
+  /* ─── 主题色（light 默认，与 configStore light 一致）─── */
+  --bg-primary: #f0f4f8;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #e2e8f0;
+  --bg-deep: #e8edf3;
+  --bg-elevated: #ffffff;
+  --text-primary: #1e293b;
+  --text-secondary: #475569;
+  --text-muted: #94a3b8;
+  --accent: #3b82f6;
+  --accent-dim: rgba(59, 130, 246, 0.08);
+  --accent-glow: rgba(59, 130, 246, 0.12);
+  --border: #cbd5e1;
+  --danger: #dc2626;
+  --warning: #d97706;
+  --success: #16a34a;
+  --color-on-accent: #fff;
+
+  /* 语义色 tint 刻度（单一来源；color-mix 经 var(--danger/--warning/--success) 自动跟随主题。
+     仅在 :root 定义，无需在 dark/metal/green 块重复。三档：soft 8% / 默认 12% / hover 28% */
+  --danger-bg:        color-mix(in srgb, var(--danger) 12%, transparent);
+  --danger-bg-soft:  color-mix(in srgb, var(--danger) 8%,  transparent);
+  --danger-bg-hover: color-mix(in srgb, var(--danger) 28%, transparent);
+  --danger-strong:   var(--danger); /* 实色危险表面；表面文字用 var(--color-on-accent) 保 AA */
+  --warning-bg:      color-mix(in srgb, var(--warning) 12%, transparent);
+  --warning-bg-soft: color-mix(in srgb, var(--warning) 8%,  transparent);
+  --success-bg:      color-mix(in srgb, var(--success) 12%, transparent);
+  --success-bg-soft: color-mix(in srgb, var(--success) 8%,  transparent);
+  --success-dim:     color-mix(in srgb, var(--success) 20%, var(--bg-primary)); /* 替代组件内 #1a3a1a 兜底 */
+
+  /* ─── 字体 ─── */
+  --font-display: 'Noto Serif SC', 'Source Han Serif SC', 'STSong', serif;
+  --font-body: 'Noto Sans SC', 'Source Han Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+
+  /* ─── 间距 ─── */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* ─── 排版 Type Scale ─── */
+  --font-size-xs: 0.72rem;     /* 极小标签、徽章 */
+  --font-size-sm: 0.78rem;     /* 次要说明文字 */
+  --font-size-base: 0.82rem;   /* 正文、表单 */
+  --font-size-md: 0.88rem;     /* 小标题 */
+  --font-size-lg: 0.95rem;     /* 标题 */
+  --font-size-xl: 1.1rem;      /* 大标题 */
+
+  /* ─── 圆角 ─── */
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 50%;
+
+  /* ─── 阴影 ─── */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.08);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.12);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.16);
+  --shadow-glow: 0 0 0 3px var(--accent-dim);
+
+  /* ─── 动画 ─── */
+  --duration-fast: 150ms;
+  --duration-normal: 250ms;
+  --duration-slow: 400ms;
+  --ease-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* Shared motion contract for adaptive Crystal surfaces. */
+  --motion-enter: 420ms;
+  --motion-settle: 560ms;
+  --motion-press: 120ms;
+  --motion-lift: 4px;
+  --motion-ease: var(--ease-out);
+
+  /* ─── 布局尺寸 ─── */
+  --right-panel-width: 340px;
+
+  /* ─── 移动端 Token ─── */
+  --touch-min: 44px;
+  --touch-spacing: 8px;
+  --mobile-nav-height: 56px;
+  --mobile-header-height: 48px;
+
+  /* ─── UI Settings（默认值，由 UISettingsContext 运行时覆盖）─── */
+  --font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif;
+  --ui-font-size: 14px;
+  --body-font-size: 15px;
+  --body-line-height: 1.6;
+
+  /* ═══════════════════════════════════════════════
+     扩展 Token — 语义色 / 维度色 / 响应式布局
+     ═══════════════════════════════════════════════ */
+
+  /* 语义色：难度等级（随主题变化） */
+  --difficulty-easy: var(--success);
+  --difficulty-medium: var(--warning);
+  --difficulty-hard: var(--danger);
+
+  /* 维度色：固定品牌标识色，不随主题变化 */
+  --dim-world-type: #6366f1;
+  --dim-tone: #f59e0b;
+  --dim-conflict: #ef4444;
+  --dim-geography: #10b981;
+  --dim-factions: #8b5cf6;
+  --dim-npcs: #ec4899;
+  --dim-culture: #14b8a6;
+  --dim-rules: #f97316;
+
+  /* 响应式布局 token */
+  --drawer-width: clamp(280px, 80vw, 560px);
+  --overlay-max: 92vw;
+  --space-inline: clamp(8px, 2vw, 16px);
+  --grid-card-min: 360px; /* 事件库卡片最小宽度：用户请求由 240px 加宽至 360px（1.5× 原 240px），解决包名截断；仍为 EventLibrary.tsx:155 消费的唯一 min-width 规范 token */
+
+  /* ─── 编辑器专用 Token（Mod 系统：卡片画布 / 规则节点图）───
+     全部派生自基础 Token，自动跟随 4 主题，无独立重写 */
+  --canvas-grid:  color-mix(in srgb, var(--border) 40%, transparent);
+  --node-border:  var(--border);
+  --node-trigger: var(--accent);
+  --node-effect:  var(--success);
+  --node-event:   var(--warning);
+  --node-error:   var(--danger);
+
+  /* 语义色：状态标签（自动跟随4主题） */
+  --status-brewing-bg: var(--warning-bg);
+  --status-brewing-text: var(--warning);
+  --status-active-bg: var(--danger-bg);
+  --status-active-text: var(--danger);
+  --status-resolved-bg: var(--success-bg);
+  --status-resolved-text: var(--success);
+
+  /* 语义色：事件层级（mythic/political 为固定语义色，其余跟随主题） */
+  --event-level-mythic: #a855f7;
+  --event-level-political: #3b82f6;
+  --event-level-factional: var(--warning);
+  --event-level-economic: var(--success);
+  --event-level-civilian: var(--text-muted);
+
+  /* 断点参考值（@media 内必须用裸数值，此处仅供 JS 同步与文档参考） */
+  --bp-xs: 360px;
+  --bp-sm: 480px;
+  --bp-md: 768px;
+  --bp-lg: 1024px;
+}
+
+/* ─── 主题：Dark ─── */
+[data-theme="dark"] {
+  --bg-primary: #0b0d13;
+  --bg-secondary: #111420;
+  --bg-tertiary: #1e2336;
+  --bg-deep: #08090e;
+  --bg-elevated: #252a3d;
+  --text-primary: #e8e4dc;
+  --text-secondary: #9a96a0;
+  --text-muted: #5c5966;
+  --accent: #c8a26c;
+  --accent-dim: rgba(200, 162, 108, 0.1);
+  --accent-glow: rgba(200, 162, 108, 0.15);
+  --border: #2a2f42;
+  --danger: #e05252;
+  --warning: #d4a24e;
+  --success: #5ab87a;
+}
+
+/* ─── 主题：Metal ─── */
+[data-theme="metal"] {
+  --bg-primary: #f4f5f7;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #e8eaef;
+  --bg-deep: #ecedf1;
+  --bg-elevated: #ffffff;
+  --text-primary: #2d3142;
+  --text-secondary: #5c6178;
+  --text-muted: #9a9eb0;
+  --accent: #6b7a94;
+  --accent-dim: rgba(107, 122, 148, 0.08);
+  --accent-glow: rgba(107, 122, 148, 0.12);
+  --border: #d4d7de;
+  --danger: #dc3545;
+  --warning: #c2860a;
+  --success: #28a76a;
+}
+
+/* ─── 主题：Green ─── */
+[data-theme="green"] {
+  --bg-primary: #f2f7f4;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #e0ede5;
+  --bg-deep: #e9f1ec;
+  --bg-elevated: #ffffff;
+  --text-primary: #1e3328;
+  --text-secondary: #4a6b58;
+  --text-muted: #8aab97;
+  --accent: #4a8c6a;
+  --accent-dim: rgba(74, 140, 106, 0.08);
+  --accent-glow: rgba(74, 140, 106, 0.12);
+  --border: #c8ddd0;
+  --danger: #dc3545;
+  --warning: #c2860a;
+  --success: #28a76a;
+}
+
+/* Dawn V4 journey surfaces: one semantic contract, four visual themes. */
+:root,
+[data-theme="light"] {
+  --journey-backdrop: url('/art/theme/ui-kit/dawn-v4/backdrops/common-journey-backdrop-v1.png');
+  --creation-bg: #edf5f0;
+  --creation-surface: rgba(255, 255, 248, .74);
+  --creation-surface-muted: rgba(229, 242, 235, .76);
+  --creation-elevated: rgba(255, 255, 248, .88);
+  --creation-text: #294b45;
+  --creation-muted: #648078;
+  --creation-border: rgba(122, 166, 153, .42);
+  --creation-accent: #b39453;
+  --creation-glow: rgba(193, 220, 210, .48);
+  --creation-input: rgba(255, 255, 248, .82);
+  --creation-selected: rgba(229, 242, 235, .76);
+  --creation-disabled: rgba(100, 128, 120, .45);
+  --creation-focus: #b39453;
+  --creation-danger: #a85151;
+  --creation-overlay: rgba(20, 35, 44, .42);
+  --creation-button: #b39453;
+}
+
+[data-theme="dark"] {
+  --journey-backdrop: url('/art/theme/ui-kit/dawn-v4/backdrops/common-journey-backdrop-nocturne-v1.png');
+  --creation-bg: #182035;
+  --creation-surface: rgba(27, 36, 58, .78);
+  --creation-surface-muted: rgba(77, 103, 130, .5);
+  --creation-elevated: rgba(35, 49, 79, .9);
+  --creation-text: #e8eee8;
+  --creation-muted: #b5c0c7;
+  --creation-border: rgba(166, 190, 203, .42);
+  --creation-accent: #d5b879;
+  --creation-glow: rgba(123, 168, 193, .36);
+  --creation-input: rgba(17, 25, 45, .7);
+  --creation-selected: rgba(77, 103, 130, .5);
+  --creation-disabled: rgba(181, 192, 199, .42);
+  --creation-focus: #f0cf88;
+  --creation-danger: #ef9b93;
+  --creation-overlay: rgba(8, 15, 32, .58);
+  --creation-button: #d5b879;
+}
+
+[data-theme="metal"] {
+  --journey-backdrop: url('/art/theme/ui-kit/dawn-v4/backdrops/common-journey-backdrop-silver-v1.png');
+  --creation-bg: #e9edf2;
+  --creation-surface: rgba(248, 250, 252, .76);
+  --creation-surface-muted: rgba(222, 234, 242, .8);
+  --creation-elevated: rgba(248, 250, 252, .9);
+  --creation-text: #303b4d;
+  --creation-muted: #68788d;
+  --creation-border: rgba(126, 150, 173, .44);
+  --creation-accent: #a88750;
+  --creation-glow: rgba(172, 205, 229, .45);
+  --creation-input: rgba(255, 255, 255, .8);
+  --creation-selected: rgba(222, 234, 242, .8);
+  --creation-disabled: rgba(104, 120, 141, .42);
+  --creation-focus: #9e793e;
+  --creation-danger: #ad5b5b;
+  --creation-overlay: rgba(24, 38, 48, .4);
+  --creation-button: #a88750;
+}
+
+[data-theme="green"] {
+  --journey-backdrop: url('/art/theme/ui-kit/dawn-v4/backdrops/common-journey-backdrop-forest-v1.png');
+  --creation-bg: #e8f2eb;
+  --creation-surface: rgba(246, 252, 246, .74);
+  --creation-surface-muted: rgba(216, 239, 223, .8);
+  --creation-elevated: rgba(246, 252, 246, .88);
+  --creation-text: #264b39;
+  --creation-muted: #5f806d;
+  --creation-border: rgba(105, 153, 126, .44);
+  --creation-accent: #b39453;
+  --creation-glow: rgba(149, 199, 166, .42);
+  --creation-input: rgba(249, 255, 250, .8);
+  --creation-selected: rgba(216, 239, 223, .8);
+  --creation-disabled: rgba(95, 128, 109, .42);
+  --creation-focus: #8e6d36;
+  --creation-danger: #a55151;
+  --creation-overlay: rgba(18, 42, 33, .4);
+  --creation-button: #b39453;
+}
